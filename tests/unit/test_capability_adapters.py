@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -45,20 +45,26 @@ def anyio_backend() -> str:
 @pytest.mark.anyio
 async def test_calendar_request_crosses_capability_boundary() -> None:
     calendar: CalendarCapability = InMemoryCalendar()
+    user_id = uuid4()
     starts_at = datetime(2026, 8, 24, 9, tzinfo=UTC)
     created = await calendar.create_event(
+        user_id,
         CalendarEventRequest(
             title="Dentist",
             starts_at=starts_at,
             ends_at=starts_at + timedelta(hours=1),
-        )
+        ),
     )
 
     events = await calendar.list_events(
+        user_id=user_id,
         starts_at=starts_at - timedelta(days=1),
         ends_at=starts_at + timedelta(days=1),
+        timezone="UTC",
+        limit=20,
     )
     updated = await calendar.update_event(
+        user_id,
         created.id,
         CalendarEventChange(title="Dentist appointment"),
     )
@@ -66,11 +72,14 @@ async def test_calendar_request_crosses_capability_boundary() -> None:
     assert [event.id for event in events] == [created.id]
     assert updated.title == "Dentist appointment"
 
-    await calendar.delete_event(created.id)
+    await calendar.delete_event(user_id, created.id)
     assert (
         await calendar.list_events(
+            user_id=user_id,
             starts_at=starts_at - timedelta(days=1),
             ends_at=starts_at + timedelta(days=1),
+            timezone="UTC",
+            limit=20,
         )
         == ()
     )

@@ -6,12 +6,19 @@ import uvicorn
 from fastapi import FastAPI
 from sqlalchemy import Engine
 
+from atlas.agent.calendar_router import CalendarAgentRouter
 from atlas.api.health import router as health_router
 from atlas.api.middleware import add_request_context
 from atlas.config.config import Settings, get_settings
 from atlas.config.observability import configure_logging
 from atlas.connections.routes import router as connections_router
 from atlas.db.session import create_database_engine, create_session_factory
+from atlas.inference import InferenceCapability, LlamaCppInferenceClient
+from atlas.integrations.calendar import (
+    CalendarCapability,
+    CalendarReadService,
+    GoogleCalendarClient,
+)
 from atlas.integrations.google import (
     CredentialCipher,
     GoogleConnectionService,
@@ -34,12 +41,18 @@ def create_app(
     telegram: TelegramCapability | None = None,
     telegram_browser_auth: TelegramBrowserAuth | None = None,
     google_oauth: GoogleOAuth | None = None,
+    calendar: CalendarCapability | None = None,
+    calendar_read_service: CalendarReadService | None = None,
+    inference: InferenceCapability | None = None,
 ) -> FastAPI:
     """Create the API with explicit dependencies when provided, or configured defaults."""
 
     resolved_settings = settings or get_settings()
     resolved_engine = database_engine or create_database_engine(resolved_settings)
     session_factory = create_session_factory(resolved_engine)
+    resolved_inference = inference
+    if resolved_inference is None and resolved_settings.model_routing_enabled:
+        resolved_inference = LlamaCppInferenceClient(resolved_settings.model_base_url)
     resolved_browser_auth = telegram_browser_auth
     if (
         resolved_browser_auth is None
@@ -83,6 +96,22 @@ def create_app(
         state_signer=state_signer,
         oauth_request_ttl=timedelta(minutes=resolved_settings.google_oauth_request_ttl_minutes),
     )
+    resolved_calendar = calendar
+    if (
+        resolved_calendar is None
+        and resolved_google_oauth is not None
+        and credential_cipher is not None
+        and state_signer is not None
+    ):
+        resolved_calendar = GoogleCalendarClient(google_connection_service)
+    resolved_calendar_read_service = calendar_read_service or (
+        CalendarReadService(resolved_calendar) if resolved_calendar is not None else None
+    )
+    calendar_router = (
+        CalendarAgentRouter(resolved_inference)
+        if resolved_calendar_read_service is not None
+        else None
+    )
     resolved_telegram = telegram
     if resolved_telegram is None and resolved_settings.telegram_bot_token is not None:
         resolved_telegram = TelegramBotClient(resolved_settings.telegram_bot_token)
@@ -92,6 +121,8 @@ def create_app(
             resolved_telegram,
             settings_service,
             admin_telegram_user_id=resolved_settings.telegram_admin_user_id,
+            calendar_read_service=resolved_calendar_read_service,
+            calendar_router=calendar_router,
         )
         if resolved_telegram is not None
         else None
@@ -112,6 +143,10 @@ def create_app(
             await resolved_browser_auth.aclose()
         if isinstance(resolved_google_oauth, GoogleOAuthClient):
             await resolved_google_oauth.aclose()
+        if isinstance(resolved_calendar, GoogleCalendarClient):
+            await resolved_calendar.aclose()
+        if isinstance(resolved_inference, LlamaCppInferenceClient):
+            await resolved_inference.aclose()
         resolved_engine.dispose()
 
     application = FastAPI(title="Atlas", version="0.1.0", lifespan=lifespan)
@@ -121,6 +156,7 @@ def create_app(
     application.state.telegram_messaging_service = telegram_messaging_service
     application.state.settings_service = settings_service
     application.state.google_connection_service = google_connection_service
+    application.state.calendar_read_service = resolved_calendar_read_service
     add_request_context(application)
     application.include_router(health_router)
     application.include_router(portal_auth_router)

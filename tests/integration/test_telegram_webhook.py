@@ -1,4 +1,5 @@
-from uuid import uuid4
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -10,6 +11,9 @@ from atlas.config.config import Settings
 from atlas.db.models import TelegramAccessRequest, TelegramAccessRequestStatus
 from atlas.db.repositories import AtlasRepository
 from atlas.db.session import session_scope
+from atlas.inference import InMemoryInference
+from atlas.integrations.calendar import CalendarEvent, CalendarReadService, InMemoryCalendar
+from atlas.integrations.google.service import GoogleCredentialChanged
 from atlas.telegram import InMemoryTelegram, TelegramButton, TelegramMessagingService
 from atlas.telegram.browser_auth import VerifiedTelegramIdentity
 from atlas.telegram.webhook import TELEGRAM_SECRET_HEADER
@@ -18,6 +22,117 @@ from atlas.telegram.webhook import TELEGRAM_SECRET_HEADER
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+class CredentialChangingCalendar(InMemoryCalendar):
+    async def list_events(
+        self,
+        *,
+        user_id: UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        timezone: str,
+        limit: int,
+    ) -> tuple[CalendarEvent, ...]:
+        del user_id, starts_at, ends_at, timezone, limit
+        raise GoogleCredentialChanged
+
+
+@pytest.mark.anyio
+async def test_calendar_question_returns_mocked_tomorrow_events(
+    postgres_engine: Engine,
+) -> None:
+    telegram = InMemoryTelegram()
+    provider_user_id = uuid4().int % 9_000_000_000 + 1
+    calendar = InMemoryCalendar(
+        [
+            CalendarEvent(
+                id="planning",
+                title="Project planning",
+                starts_at=datetime(2026, 10, 26, 17, tzinfo=UTC),
+                ends_at=datetime(2026, 10, 26, 18, tzinfo=UTC),
+            )
+        ]
+    )
+    app = create_app(
+        Settings(
+            environment="test",
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_admin_user_id=provider_user_id,
+        ),
+        postgres_engine,
+        telegram,
+        calendar_read_service=CalendarReadService(
+            calendar,
+            clock=lambda: datetime(2026, 10, 25, 12, tzinfo=UTC),
+        ),
+        inference=InMemoryInference(
+            {},
+            default_response=('{"tool":"calendar.list_events","period":"tomorrow"}'),
+        ),
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        response = await client.post(
+            "/webhooks/telegram",
+            headers={TELEGRAM_SECRET_HEADER: "test-webhook-secret"},
+            json=_message_update(
+                uuid4().int % 9_000_000_000 + 1,
+                provider_user_id=provider_user_id,
+                text="What does my next day look like?",
+            ),
+        )
+
+    assert response.json() == {"status": "processed"}
+    assert telegram.sent_messages[-1].text == (
+        "Your calendar tomorrow:\n• 5:00 PM–6:00 PM — Project planning"
+    )
+
+
+@pytest.mark.anyio
+async def test_calendar_credential_race_returns_transient_message(
+    postgres_engine: Engine,
+) -> None:
+    telegram = InMemoryTelegram()
+    provider_user_id = uuid4().int % 9_000_000_000 + 1
+    app = create_app(
+        Settings(
+            environment="test",
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_admin_user_id=provider_user_id,
+        ),
+        postgres_engine,
+        telegram,
+        calendar=CredentialChangingCalendar(),
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        response = await client.post(
+            "/webhooks/telegram",
+            headers={TELEGRAM_SECRET_HEADER: "test-webhook-secret"},
+            json=_message_update(
+                uuid4().int % 9_000_000_000 + 1,
+                provider_user_id=provider_user_id,
+                text="What is on my calendar tomorrow?",
+            ),
+        )
+
+    assert response.json() == {"status": "processed"}
+    assert telegram.sent_messages[-1].text == (
+        "Your Google connection changed while I was reading it. Please try again."
+    )
 
 
 class StubTelegramBrowserAuth:

@@ -116,6 +116,10 @@ ATLAS_LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b10524
 `.env` files and model weights are ignored by Git. Never commit secrets, OAuth credentials, tokens,
 or private user data.
 
+Set `ATLAS_MODEL_ROUTING_ENABLED=true` only when the configured llama.cpp server has a compatible
+chat model loaded. Atlas uses its schema-constrained `/v1/chat/completions` endpoint for tool
+selection and otherwise falls back to deterministic routing.
+
 ### Telegram
 
 Set the bot token issued by BotFather and a private webhook secret:
@@ -201,6 +205,15 @@ Place a GGUF model in `models/` and make `ATLAS_MODEL_FILE` match its filename:
 models/
 └── model.gguf
 ```
+
+Enable schema-constrained model tool selection after the model is available:
+
+```dotenv
+ATLAS_MODEL_ROUTING_ENABLED=true
+```
+
+When disabled or temporarily unavailable, Atlas retains a narrow deterministic fallback for basic
+calendar reads. Model output is validated before any user-scoped tool executes.
 
 ### Start the local stack
 

@@ -1,13 +1,14 @@
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
+from uuid import UUID
 
 from atlas.integrations.calendar.contracts import (
     CalendarEvent,
     CalendarEventChange,
+    CalendarEventId,
     CalendarEventRequest,
 )
-from atlas.shared.field_types import ExternalId
 
 
 class InMemoryCalendar:
@@ -17,20 +18,34 @@ class InMemoryCalendar:
         self._events = {event.id: event for event in events}
         self._next_id = 1
 
+    def is_available(self, user_id: UUID) -> bool:
+        del user_id
+        return True
+
     async def list_events(
-        self, *, starts_at: datetime, ends_at: datetime
+        self,
+        *,
+        user_id: UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        timezone: str,
+        limit: int,
     ) -> tuple[CalendarEvent, ...]:
         """Return overlapping events ordered by start time, then ID."""
 
+        del user_id, timezone
         self._validate_window(starts_at, ends_at)
+        if limit <= 0:
+            raise ValueError("calendar event limit must be positive")
         matching = (
             event
             for event in self._events.values()
             if event.starts_at < ends_at and event.ends_at > starts_at
         )
-        return tuple(sorted(matching, key=lambda event: (event.starts_at, event.id)))
+        return tuple(sorted(matching, key=lambda event: (event.starts_at, event.id)))[:limit]
 
-    async def create_event(self, request: CalendarEventRequest) -> CalendarEvent:
+    async def create_event(self, user_id: UUID, request: CalendarEventRequest) -> CalendarEvent:
+        del user_id
         self._validate_window(request.starts_at, request.ends_at)
         event = CalendarEvent(
             id=self._take_id(),
@@ -44,10 +59,14 @@ class InMemoryCalendar:
         return event
 
     async def update_event(
-        self, event_id: ExternalId, change: CalendarEventChange
+        self,
+        user_id: UUID,
+        event_id: CalendarEventId,
+        change: CalendarEventChange,
     ) -> CalendarEvent:
         """Apply supplied fields to an existing event and revalidate its time range."""
 
+        del user_id
         current = self._events[event_id]
         event = replace(
             current,
@@ -63,10 +82,11 @@ class InMemoryCalendar:
         self._events[event_id] = event
         return event
 
-    async def delete_event(self, event_id: ExternalId) -> None:
+    async def delete_event(self, user_id: UUID, event_id: CalendarEventId) -> None:
+        del user_id
         del self._events[event_id]
 
-    def _take_id(self) -> ExternalId:
+    def _take_id(self) -> CalendarEventId:
         """Return the next deterministic ID without colliding with seeded events."""
 
         while (event_id := f"calendar-{self._next_id}") in self._events:

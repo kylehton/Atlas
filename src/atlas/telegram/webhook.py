@@ -6,11 +6,25 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
+from atlas.agent.calendar_router import CalendarAgentRouter
 from atlas.db.models import ACCESS_REFERENCE_CODE_LENGTH, TelegramAccessRequestStatus
 from atlas.db.repositories import AtlasRepository
 from atlas.db.session import session_scope
+from atlas.integrations.calendar import (
+    CalendarAuthorizationRequired,
+    CalendarProviderError,
+    CalendarReadService,
+    format_calendar_read_result,
+)
+from atlas.integrations.google import GoogleOAuthError
+from atlas.integrations.google.service import (
+    GoogleAuthorizationRejected,
+    GoogleConnectionBusy,
+    GoogleCredentialChanged,
+)
 from atlas.onboarding import SettingsLoginUnavailable, SettingsService
 from atlas.shared.field_types import LONG_TEXT_MAX_LENGTH
+from atlas.shared.timezones import DEFAULT_TIMEZONE
 from atlas.telegram.contracts import (
     TELEGRAM_PROVIDER,
     IncomingTelegramCallback,
@@ -84,11 +98,15 @@ class TelegramWebhookService:
         settings_service: SettingsService,
         *,
         admin_telegram_user_id: int | None,
+        calendar_read_service: CalendarReadService | None = None,
+        calendar_router: CalendarAgentRouter | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._telegram = telegram
         self._settings_service = settings_service
         self._admin_telegram_user_id = admin_telegram_user_id
+        self._calendar_read_service = calendar_read_service
+        self._calendar_router = calendar_router
 
     async def process(
         self,
@@ -165,6 +183,61 @@ class TelegramWebhookService:
                 buttons=(TelegramButton(text="Open notifications", url=login.url),),
             )
             return
+        if self._calendar_read_service is not None and self._calendar_router is not None:
+            preferences = repository.get_preferences(incoming.user_id)
+            period_request = await self._calendar_router.select(
+                incoming.text,
+                timezone=(preferences.timezone if preferences is not None else DEFAULT_TIMEZONE),
+            )
+            if period_request is not None:
+                if not self._calendar_read_service.is_available(incoming.user_id):
+                    await self._telegram.send_message(
+                        chat_id=incoming.chat_id,
+                        text=(
+                            "I don't have access to your calendar yet. "
+                            "Connect or reauthorize Google Calendar in Atlas Connections."
+                        ),
+                    )
+                    return
+                calendar_request = self._calendar_read_service.resolve_period(period_request)
+                try:
+                    calendar_result = await self._calendar_read_service.execute(
+                        user_id=incoming.user_id,
+                        request=calendar_request,
+                        period=period_request.period,
+                    )
+                except (CalendarAuthorizationRequired, GoogleAuthorizationRejected):
+                    await self._telegram.send_message(
+                        chat_id=incoming.chat_id,
+                        text=("Google Calendar needs to be reauthorized in Atlas Connections."),
+                    )
+                    return
+                except GoogleConnectionBusy:
+                    await self._telegram.send_message(
+                        chat_id=incoming.chat_id,
+                        text="Your Google connection is being disconnected. Try again shortly.",
+                    )
+                    return
+                except GoogleCredentialChanged:
+                    await self._telegram.send_message(
+                        chat_id=incoming.chat_id,
+                        text=(
+                            "Your Google connection changed while I was reading it. "
+                            "Please try again."
+                        ),
+                    )
+                    return
+                except (CalendarProviderError, GoogleOAuthError):
+                    await self._telegram.send_message(
+                        chat_id=incoming.chat_id,
+                        text="I couldn't reach Google Calendar. Please try again shortly.",
+                    )
+                    return
+                await self._telegram.send_message(
+                    chat_id=incoming.chat_id,
+                    text=format_calendar_read_result(calendar_result),
+                )
+                return
         await self._telegram.send_message(
             chat_id=incoming.chat_id,
             text="Atlas is connected and received your message.",

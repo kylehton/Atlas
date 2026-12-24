@@ -148,6 +148,23 @@ class GoogleConnectionService:
             integration = self._get_integration(AtlasRepository(database_session), user_id)
             return _snapshot(integration)
 
+    def capability_available(
+        self,
+        user_id: UUID,
+        capability: GoogleCapabilityName,
+    ) -> bool:
+        """Return whether a user's current Google grant can serve one capability."""
+
+        with session_scope(self._session_factory) as database_session:
+            integration = self._get_integration(AtlasRepository(database_session), user_id)
+            if integration is None:
+                return False
+            return (
+                integration.status in {IntegrationStatus.CONNECTED, IntegrationStatus.DEGRADED}
+                and CAPABILITY_SCOPES[capability] in integration.scopes
+                and integration.encrypted_refresh_token is not None
+            )
+
     def begin_authorization(
         self,
         session_token: str,
